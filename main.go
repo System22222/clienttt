@@ -42,7 +42,7 @@ const (
 var allowedKeys = map[string]bool{
 	"cape": true, "halo": true, "crown": true, "pet": true, "petSide": true, "aura": true,
 	"auraColor": true, "vincha": true, "alas": true, "punos": true, "botas": true, "combo": true,
-	"katana": true, "pc": true, "guadana": true,
+	"katana": true, "pc": true, "guadana": true, "lentes": true,
 }
 
 var (
