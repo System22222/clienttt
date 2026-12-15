@@ -129,6 +129,9 @@ type server struct {
 	tokens map[string]tokenInfo
 
 	chat chatState
+
+	emoMu  sync.Mutex
+	emotes map[string]emoteInfo
 }
 
 func newServer(st *store, mojangURL string) *server {
@@ -151,6 +154,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/profiles", s.handleGet)
 	mux.HandleFunc("POST /v1/chat", s.handleChatSend)
 	mux.HandleFunc("GET /v1/chat", s.handleChatGet)
+	mux.HandleFunc("PUT /v1/emote", s.handleEmotePut)
+	mux.HandleFunc("GET /v1/emotes", s.handleEmotesGet)
 	return mux
 }
 
@@ -551,6 +556,99 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// ---------- emotes (F10 en el cliente) ----------
+// Viven solo en memoria y duran poco: el cliente renueva cada pocos segundos mientras el emote sigue activo.
+
+const (
+	emoteTTL    = 15 * time.Second
+	emoteMaxLen = 16
+)
+
+var emoteIDRe = regexp.MustCompile(`^[a-z0-9_]{1,16}$`)
+
+type emoteInfo struct {
+	id    string
+	start time.Time
+	seen  time.Time
+}
+
+type emoteOut struct {
+	ID  string `json:"id"`
+	Age int64  `json:"age"` // milisegundos desde que empezo
+}
+
+// PUT /v1/emote {"id":"saludar"}  (id vacio = terminar el emote)
+func (s *server) handleEmotePut(w http.ResponseWriter, r *http.Request) {
+	uuid, ok := s.authed(r)
+	if !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return
+	}
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256)).Decode(&in); err != nil {
+		fail(w, http.StatusBadRequest, "datos invalidos")
+		return
+	}
+	if in.ID != "" && !emoteIDRe.MatchString(in.ID) {
+		fail(w, http.StatusBadRequest, "emote no valido")
+		return
+	}
+	now := s.now()
+	s.emoMu.Lock()
+	if s.emotes == nil {
+		s.emotes = map[string]emoteInfo{}
+	}
+	if in.ID == "" {
+		delete(s.emotes, uuid)
+	} else {
+		cur, had := s.emotes[uuid]
+		if had && cur.id == in.ID && now.Sub(cur.seen) < emoteTTL {
+			cur.seen = now
+			s.emotes[uuid] = cur
+		} else {
+			s.emotes[uuid] = emoteInfo{id: in.ID, start: now, seen: now}
+		}
+	}
+	if len(s.emotes) > 2000 {
+		for k, v := range s.emotes {
+			if now.Sub(v.seen) >= emoteTTL {
+				delete(s.emotes, k)
+			}
+		}
+	}
+	s.emoMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// GET /v1/emotes?uuids=a,b,c -> {"emotes":{"a":{"id":"saludar","age":1200}}}  (solo los que estan haciendo un emote)
+func (s *server) handleEmotesGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authed(r); !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return
+	}
+	raw := strings.Split(r.URL.Query().Get("uuids"), ",")
+	if len(raw) > maxUUIDs {
+		fail(w, http.StatusBadRequest, "demasiados jugadores")
+		return
+	}
+	now := s.now()
+	out := map[string]emoteOut{}
+	s.emoMu.Lock()
+	for _, x := range raw {
+		id, ok := normUUID(x)
+		if !ok {
+			continue
+		}
+		if e, found := s.emotes[id]; found && now.Sub(e.seen) < emoteTTL {
+			out[id] = emoteOut{ID: e.id, Age: now.Sub(e.start).Milliseconds()}
+		}
+	}
+	s.emoMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"emotes": out})
 }
 
 func main() {
