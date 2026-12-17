@@ -148,6 +148,7 @@ func newServer(st *store, mojangURL string) *server {
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/version", handleVersion)
 	mux.HandleFunc("GET /v1/challenge", s.handleChallenge)
 	mux.HandleFunc("POST /v1/auth", s.handleAuth)
 	mux.HandleFunc("PUT /v1/profile", s.handlePut)
@@ -157,6 +158,16 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT /v1/emote", s.handleEmotePut)
 	mux.HandleFunc("GET /v1/emotes", s.handleEmotesGet)
 	return mux
+}
+
+// GET /v1/version -> claves que acepta este servidor (sirve para saber si Render tiene el codigo nuevo).
+func handleVersion(w http.ResponseWriter, r *http.Request) {
+	keys := make([]string, 0, len(allowedKeys))
+	for k := range allowedKeys {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	writeJSON(w, http.StatusOK, map[string]any{"version": "v98", "keys": keys})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
