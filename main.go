@@ -132,6 +132,8 @@ type server struct {
 
 	emoMu  sync.Mutex
 	emotes map[string]emoteInfo
+
+	voice *voiceHub
 }
 
 func newServer(st *store, mojangURL string) *server {
@@ -143,12 +145,12 @@ func newServer(st *store, mojangURL string) *server {
 		nonces: map[string]time.Time{},
 		tokens: map[string]tokenInfo{},
 		chat:   chatState{lastSend: map[string]time.Time{}, seen: map[string]seenInfo{}},
+		voice:  newVoiceHub(),
 	}
 }
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/version", handleVersion)
 	mux.HandleFunc("GET /v1/challenge", s.handleChallenge)
 	mux.HandleFunc("POST /v1/auth", s.handleAuth)
 	mux.HandleFunc("PUT /v1/profile", s.handlePut)
@@ -157,17 +159,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/chat", s.handleChatGet)
 	mux.HandleFunc("PUT /v1/emote", s.handleEmotePut)
 	mux.HandleFunc("GET /v1/emotes", s.handleEmotesGet)
+	mux.HandleFunc("GET /v1/voice", s.handleVoice)
 	return mux
-}
-
-// GET /v1/version -> claves que acepta este servidor (sirve para saber si Render tiene el codigo nuevo).
-func handleVersion(w http.ResponseWriter, r *http.Request) {
-	keys := make([]string, 0, len(allowedKeys))
-	for k := range allowedKeys {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	writeJSON(w, http.StatusOK, map[string]any{"version": "v98", "keys": keys})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
