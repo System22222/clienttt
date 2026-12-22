@@ -133,6 +133,7 @@ type server struct {
 	emoMu  sync.Mutex
 	emotes map[string]emoteInfo
 
+	voice *voiceHub
 }
 
 func newServer(st *store, mojangURL string) *server {
@@ -144,6 +145,7 @@ func newServer(st *store, mojangURL string) *server {
 		nonces: map[string]time.Time{},
 		tokens: map[string]tokenInfo{},
 		chat:   chatState{lastSend: map[string]time.Time{}, seen: map[string]seenInfo{}},
+		voice:  newVoiceHub(),
 	}
 }
 
@@ -157,6 +159,7 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("GET /v1/chat", s.handleChatGet)
 	mux.HandleFunc("PUT /v1/emote", s.handleEmotePut)
 	mux.HandleFunc("GET /v1/emotes", s.handleEmotesGet)
+	mux.HandleFunc("GET /v1/voice", s.handleVoice)
 	return mux
 }
 
