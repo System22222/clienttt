@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -119,11 +120,11 @@ type tokenInfo struct {
 }
 
 type server struct {
-	st     *store
-	mojang string
+	st          *store
+	mojang      string
 	premiumFile string // opcional: lista de jugadores premium de Lelelay; vacio = cualquier cuenta de Minecraft original
-	hc     *http.Client
-	now    func() time.Time
+	hc          *http.Client
+	now         func() time.Time
 
 	mu     sync.Mutex
 	nonces map[string]time.Time
@@ -166,6 +167,8 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT /v1/card", s.handleCardPut)
 	mux.HandleFunc("GET /v1/card", s.handleCardGet)
 	mux.HandleFunc("GET /v1/cards", s.handleCardSearch)
+	mux.HandleFunc("POST /v1/share", s.handleSharePut)
+	mux.HandleFunc("GET /v1/share/{code}", s.handleShareGet)
 	return mux
 }
 
@@ -566,14 +569,14 @@ func (s *server) handleChatGet(w http.ResponseWriter, r *http.Request) {
 
 const (
 	maxBio     = 60
-	maxPhoto   = 16000// letras en base64
+	maxPhoto   = 16000 // letras en base64
 	maxCards   = 5000
 	maxResults = 20
 )
 
 type card struct {
-	Name  string `json:"name"`
-	Bio   string `json:"bio"`
+	Name    string `json:"name"`
+	Bio     string `json:"bio"`
 	Photo   string `json:"photo,omitempty"` // JPEG en base64
 	Minutes int    `json:"minutes"`         // horas jugadas, en minutos (las informa el launcher)
 }
@@ -825,6 +828,7 @@ func main() {
 	}
 	s := newServer(st, env("MOJANG_SESSION_URL", "https://sessionserver.mojang.com"))
 	s.premiumFile = env("LELELAY_PREMIUM_FILE", "")
+	shareDir = filepath.Join(*data, "compartidos")
 	go s.gc()
 	srv := &http.Server{
 		Addr:              *addr,
@@ -839,4 +843,139 @@ func main() {
 		log.Fatal(srv.ListenAndServeTLS(*cert, *key))
 	}
 	log.Fatal(srv.ListenAndServe())
+}
+
+// ---- Perfiles compartidos por codigo (solo lista de mods y configs, nunca .jar) ----
+
+const (
+	shareMaxBody    = 1 << 20
+	shareTTL        = 30 * 24 * time.Hour
+	shareMaxPerUser = 10
+	shareMaxTotal   = 500
+	shareAlphabet   = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz123456789" // sin 0, O, I ni l
+	shareCodeLen    = 9
+)
+
+var (
+	shareDir    = "datos/compartidos"
+	shareMu     sync.Mutex
+	shareCodeRe = regexp.MustCompile(`^[A-HJ-NP-Za-km-z1-9]{9}$`)
+)
+
+func newShareCode() (string, error) {
+	max := big.NewInt(int64(len(shareAlphabet)))
+	out := make([]byte, shareCodeLen)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		out[i] = shareAlphabet[n.Int64()]
+	}
+	return string(out), nil
+}
+
+// limpiarCompartidos borra los vencidos y los mas viejos de quien ya llego a su limite.
+// Los archivos se llaman CODIGO.uuid.json
+func limpiarCompartidos(uuid string) (total int) {
+	ents, _ := os.ReadDir(shareDir)
+	var mine []os.FileInfo
+	for _, e := range ents {
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if time.Since(info.ModTime()) > shareTTL {
+			os.Remove(filepath.Join(shareDir, e.Name()))
+			continue
+		}
+		total++
+		if strings.HasSuffix(e.Name(), "."+uuid+".json") {
+			mine = append(mine, info)
+		}
+	}
+	for len(mine) >= shareMaxPerUser {
+		old := 0
+		for i := range mine {
+			if mine[i].ModTime().Before(mine[old].ModTime()) {
+				old = i
+			}
+		}
+		os.Remove(filepath.Join(shareDir, mine[old].Name()))
+		mine = append(mine[:old], mine[old+1:]...)
+		total--
+	}
+	return total
+}
+
+// POST /v1/share  -> {"code":"Sjxhfhfh1"}
+func (s *server) handleSharePut(w http.ResponseWriter, r *http.Request) {
+	uuid, ok := s.authed(r)
+	if !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return
+	}
+	var pack map[string]json.RawMessage
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, shareMaxBody)).Decode(&pack); err != nil || pack["version"] == nil {
+		fail(w, http.StatusBadRequest, "perfil no valido o demasiado grande")
+		return
+	}
+	b, err := json.Marshal(pack)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "perfil no valido")
+		return
+	}
+	code, err := newShareCode()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "no se pudo crear el codigo")
+		return
+	}
+	shareMu.Lock()
+	defer shareMu.Unlock()
+	if err := os.MkdirAll(shareDir, 0o755); err != nil {
+		fail(w, http.StatusInternalServerError, "no se pudo guardar")
+		return
+	}
+	if limpiarCompartidos(uuid) >= shareMaxTotal {
+		fail(w, http.StatusServiceUnavailable, "no hay espacio para mas perfiles compartidos")
+		return
+	}
+	if err := os.WriteFile(filepath.Join(shareDir, code+"."+uuid+".json"), b, 0o600); err != nil {
+		fail(w, http.StatusInternalServerError, "no se pudo guardar")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"code": code})
+}
+
+// GET /v1/share/{code}
+func (s *server) handleShareGet(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authed(r); !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return
+	}
+	code := r.PathValue("code")
+	if !shareCodeRe.MatchString(code) {
+		fail(w, http.StatusNotFound, "no existe")
+		return
+	}
+	shareMu.Lock()
+	defer shareMu.Unlock()
+	found, _ := filepath.Glob(filepath.Join(shareDir, code+".*.json"))
+	if len(found) != 1 {
+		fail(w, http.StatusNotFound, "no existe")
+		return
+	}
+	info, err := os.Stat(found[0])
+	if err != nil || time.Since(info.ModTime()) > shareTTL {
+		fail(w, http.StatusNotFound, "no existe")
+		return
+	}
+	b, err := os.ReadFile(found[0])
+	if err != nil {
+		fail(w, http.StatusNotFound, "no existe")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Write(b)
 }
