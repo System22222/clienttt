@@ -566,7 +566,7 @@ func (s *server) handleChatGet(w http.ResponseWriter, r *http.Request) {
 
 const (
 	maxBio     = 60
-	maxPhoto   = 6000 // letras en base64
+	maxPhoto   = 16000// letras en base64
 	maxCards   = 5000
 	maxResults = 20
 )
@@ -574,7 +574,8 @@ const (
 type card struct {
 	Name  string `json:"name"`
 	Bio   string `json:"bio"`
-	Photo string `json:"photo,omitempty"` // JPEG en base64
+	Photo   string `json:"photo,omitempty"` // JPEG en base64
+	Minutes int    `json:"minutes"`         // horas jugadas, en minutos (las informa el launcher)
 }
 
 func (s *server) cardPath() string {
@@ -603,8 +604,12 @@ func (s *server) handleCardPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in card
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&in); err != nil {
 		fail(w, http.StatusBadRequest, "datos invalidos")
+		return
+	}
+	if in.Minutes < 0 || in.Minutes > 10*365*24*60 {
+		fail(w, http.StatusBadRequest, "horas no validas")
 		return
 	}
 	if !utf8.ValidString(in.Bio) || utf8.RuneCountInString(in.Bio) > maxBio || strings.IndexFunc(in.Bio, unicode.IsControl) >= 0 {
@@ -628,7 +633,7 @@ func (s *server) handleCardPut(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusServiceUnavailable, "servidor lleno")
 			return
 		} else {
-			cards[t.uuid] = card{Name: t.name, Bio: in.Bio, Photo: in.Photo}
+			cards[t.uuid] = card{Name: t.name, Bio: in.Bio, Photo: in.Photo, Minutes: in.Minutes}
 		}
 		var b []byte
 		if b, err = json.Marshal(cards); err == nil {
@@ -658,6 +663,15 @@ func (s *server) readCards(w http.ResponseWriter, r *http.Request) (map[string]c
 		log.Printf("leer tarjetas: %v", err)
 		fail(w, http.StatusInternalServerError, "no se pudo leer")
 		return nil, false
+	}
+	// LELELAY_BLOCKED="Nombre1,Nombre2" (o UUIDs) en Render oculta esos perfiles.
+	for _, x := range strings.Split(os.Getenv("LELELAY_BLOCKED"), ",") {
+		x = strings.TrimSpace(x)
+		for id, c := range cards {
+			if x != "" && (strings.EqualFold(c.Name, x) || strings.EqualFold(id, x)) {
+				delete(cards, id)
+			}
+		}
 	}
 	return cards, true
 }
