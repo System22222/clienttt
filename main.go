@@ -7,6 +7,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -134,6 +135,8 @@ type server struct {
 	emotes map[string]emoteInfo
 
 	voice *voiceHub
+
+	cardMu sync.Mutex
 }
 
 func newServer(st *store, mojangURL string) *server {
@@ -160,6 +163,9 @@ func (s *server) routes() http.Handler {
 	mux.HandleFunc("PUT /v1/emote", s.handleEmotePut)
 	mux.HandleFunc("GET /v1/emotes", s.handleEmotesGet)
 	mux.HandleFunc("GET /v1/voice", s.handleVoice)
+	mux.HandleFunc("PUT /v1/card", s.handleCardPut)
+	mux.HandleFunc("GET /v1/card", s.handleCardGet)
+	mux.HandleFunc("GET /v1/cards", s.handleCardSearch)
 	return mux
 }
 
@@ -553,6 +559,143 @@ func (s *server) handleChatGet(w http.ResponseWriter, r *http.Request) {
 	c.mu.Unlock()
 	sort.Strings(online)
 	writeJSON(w, http.StatusOK, map[string]any{"messages": out, "online": online})
+}
+
+// ---------- tarjetas de perfil (foto y biografia) ----------
+// Se guardan en tarjetas.json, junto a perfiles.json. Cada jugador solo puede escribir la suya.
+
+const (
+	maxBio     = 60
+	maxPhoto   = 6000 // letras en base64
+	maxCards   = 5000
+	maxResults = 20
+)
+
+type card struct {
+	Name  string `json:"name"`
+	Bio   string `json:"bio"`
+	Photo string `json:"photo,omitempty"` // JPEG en base64
+}
+
+func (s *server) cardPath() string {
+	return filepath.Join(filepath.Dir(s.st.path), "tarjetas.json")
+}
+
+// Llamar con cardMu tomado.
+func (s *server) loadCards() (map[string]card, error) {
+	cards := map[string]card{}
+	b, err := os.ReadFile(s.cardPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return cards, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	err = json.Unmarshal(b, &cards)
+	return cards, err
+}
+
+// PUT /v1/card {"bio":"...","photo":"<jpeg base64>"}  (los dos vacios = borrar mi tarjeta)
+func (s *server) handleCardPut(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.authedInfo(r)
+	if !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return
+	}
+	var in card
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&in); err != nil {
+		fail(w, http.StatusBadRequest, "datos invalidos")
+		return
+	}
+	if !utf8.ValidString(in.Bio) || utf8.RuneCountInString(in.Bio) > maxBio || strings.IndexFunc(in.Bio, unicode.IsControl) >= 0 {
+		fail(w, http.StatusBadRequest, "biografia no valida")
+		return
+	}
+	if in.Photo != "" {
+		img, err := base64.StdEncoding.DecodeString(in.Photo)
+		if err != nil || len(in.Photo) > maxPhoto || http.DetectContentType(img) != "image/jpeg" {
+			fail(w, http.StatusBadRequest, "foto no valida")
+			return
+		}
+	}
+	s.cardMu.Lock()
+	defer s.cardMu.Unlock()
+	cards, err := s.loadCards()
+	if err == nil {
+		if in.Bio == "" && in.Photo == "" {
+			delete(cards, t.uuid)
+		} else if _, had := cards[t.uuid]; !had && len(cards) >= maxCards {
+			fail(w, http.StatusServiceUnavailable, "servidor lleno")
+			return
+		} else {
+			cards[t.uuid] = card{Name: t.name, Bio: in.Bio, Photo: in.Photo}
+		}
+		var b []byte
+		if b, err = json.Marshal(cards); err == nil {
+			tmp := s.cardPath() + ".tmp"
+			if err = os.WriteFile(tmp, b, 0o600); err == nil {
+				err = os.Rename(tmp, s.cardPath())
+			}
+		}
+	}
+	if err != nil {
+		log.Printf("guardar tarjeta: %v", err)
+		fail(w, http.StatusInternalServerError, "no se pudo guardar")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *server) readCards(w http.ResponseWriter, r *http.Request) (map[string]card, bool) {
+	if _, ok := s.authed(r); !ok {
+		fail(w, http.StatusUnauthorized, "no autorizado")
+		return nil, false
+	}
+	s.cardMu.Lock()
+	defer s.cardMu.Unlock()
+	cards, err := s.loadCards()
+	if err != nil {
+		log.Printf("leer tarjetas: %v", err)
+		fail(w, http.StatusInternalServerError, "no se pudo leer")
+		return nil, false
+	}
+	return cards, true
+}
+
+// GET /v1/card?name=Steve -> {"name","bio","photo"}
+func (s *server) handleCardGet(w http.ResponseWriter, r *http.Request) {
+	cards, ok := s.readCards(w, r)
+	if !ok {
+		return
+	}
+	name := r.URL.Query().Get("name")
+	for _, c := range cards {
+		if strings.EqualFold(c.Name, name) {
+			writeJSON(w, http.StatusOK, c)
+			return
+		}
+	}
+	fail(w, http.StatusNotFound, "ese jugador no tiene perfil")
+}
+
+// GET /v1/cards?q=ste -> {"names":["Steve",...]}
+func (s *server) handleCardSearch(w http.ResponseWriter, r *http.Request) {
+	cards, ok := s.readCards(w, r)
+	if !ok {
+		return
+	}
+	q := strings.ToLower(r.URL.Query().Get("q"))
+	names := []string{}
+	for _, c := range cards {
+		if q != "" && strings.Contains(strings.ToLower(c.Name), q) {
+			names = append(names, c.Name)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > maxResults {
+		names = names[:maxResults]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"names": names})
 }
 
 func env(k, def string) string {
