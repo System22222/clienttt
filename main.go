@@ -6,6 +6,7 @@
 package main
 
 import (
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -385,11 +386,12 @@ func (s *server) authed(r *http.Request) (string, bool) {
 
 // PUT /v1/profile {"data":{...}}  -> guarda el perfil del dueno del token (nadie puede escribir el de otro)
 func (s *server) handlePut(w http.ResponseWriter, r *http.Request) {
-	uuid, ok := s.authed(r)
+	t, ok := s.authedInfo(r)
 	if !ok {
 		fail(w, http.StatusUnauthorized, "no autorizado")
 		return
 	}
+	uuid := t.uuid
 	var in struct {
 		Data map[string]string `json:"data"`
 	}
@@ -407,7 +409,20 @@ func (s *server) handlePut(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "no se pudo guardar")
 		return
 	}
+	// En servidores no premium el juego le da otro UUID a cada jugador (sale del nombre):
+	// se guarda tambien con ese para que los demas lo encuentren.
+	if err := s.st.put(offlineUUID(t.name), p); err != nil {
+		log.Printf("guardar perfil offline: %v", err)
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// Mismo UUID que calcula Minecraft en modo offline: MD5 de "OfflinePlayer:<nombre>", version 3.
+func offlineUUID(name string) string {
+	h := md5.Sum([]byte("OfflinePlayer:" + name))
+	h[6] = h[6]&0x0f | 0x30
+	h[8] = h[8]&0x3f | 0x80
+	return hex.EncodeToString(h[:])
 }
 
 // GET /v1/profiles?uuids=a,b,c -> {"profiles":{"a":{...}}}  (solo los que existen)
